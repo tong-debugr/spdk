@@ -1,0 +1,62 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug UT: nvme_rdma_ut (Host RDMA 状态机/WR)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/test/unit/lib/nvme/nvme_rdma.c/nvme_rdma_ut",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "LD_LIBRARY_PATH", "value": "${workspaceFolder}/build/lib" }],
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "externalConsole": false
+        },
+        {
+            "name": "Debug UT: nvmf_rdma_ut (Target RDMA 状态机/SGL/MR)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/test/unit/lib/nvmf/rdma.c/rdma_ut",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "LD_LIBRARY_PATH", "value": "${workspaceFolder}/build/lib" }],
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "externalConsole": false
+        },
+        {
+            "name": "Debug nvme/hello_world (NVMe-oF TCP 实跑)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/examples/hello_world",
+            "args": [
+                "-g",
+                "-r",
+                "trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:4420 subnqn:nqn.2016-06.io.spdk:cnode1"
+            ],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "LD_LIBRARY_PATH", "value": "${workspaceFolder}/build/lib" }],
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "externalConsole": false,
+            "preLaunchTask": "SPDK: Start nvmf_tgt (TCP 127.0.0.1:4420)"
+        },
+        {
+            "name": "Debug bdev/hello_bdev (Malloc0)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/examples/hello_bdev",
+            "args": [
+                "-m", "0x4", "--no-huge", "-s", "512", "-u",
+                "--json", "${workspaceFolder}/examples/bdev/hello_world/bdev.json",
+                "-b", "Malloc0"
+            ],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "LD_LIBRARY_PATH", "value": "${workspaceFolder}/build/lib" }],
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "externalConsole": false
+        }
+    ]
+}

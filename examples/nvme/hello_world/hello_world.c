@@ -22,11 +22,13 @@ struct ctrlr_entry {
 	char				name[1024];
 };
 
+// struct ns_entry 是 hello_world.c 给每个已发现的 NVMe namespace 保存的一条记录。
+// 它让程序遍历 namespace 时，能同时找到该 namespace、它所属的控制器，以及本次读写使用的队列
 struct ns_entry {
-	struct spdk_nvme_ctrlr	*ctrlr;
-	struct spdk_nvme_ns	*ns;
-	TAILQ_ENTRY(ns_entry)	link;
-	struct spdk_nvme_qpair	*qpair;
+	struct spdk_nvme_ctrlr	*ctrlr;    // 指向 namespace 所属的 NVMe 控制器。示例用它申请 I/O 队列对。
+	struct spdk_nvme_ns	*ns;           // 指向要读写的 namespace。提交 Write 或 Read 时传入它，指定 读写哪个 namespace。
+	TAILQ_ENTRY(ns_entry)	link;      // TAILQ_ENTRY 定义的链表字段，用来把这条记录串进 g_namespaces，供 TAILQ_FOREACH 遍历。
+	struct spdk_nvme_qpair	*qpair;    // 指向本次使用的 I/O 队列对。
 };
 
 static TAILQ_HEAD(, ctrlr_entry) g_controllers = TAILQ_HEAD_INITIALIZER(g_controllers);
@@ -58,11 +60,12 @@ register_ns(struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_ns *ns)
 	       spdk_nvme_ns_get_size(ns) / 1000000000);
 }
 
+// struct hello_world_sequence 保存的是一次「写入 → 读回」操作的上下文
 struct hello_world_sequence {
-	struct ns_entry	*ns_entry;
-	char		*buf;
-	unsigned        using_cmb_io;
-	int		is_completed;
+	struct ns_entry	*ns_entry;      // 指向这次读写的目标记录
+	char		*buf;               // 指向这次读写使用的缓冲区
+	unsigned        using_cmb_io;   // 指示这次读写使用的是控制器内存缓冲区还是主机内存缓冲区
+	int		is_completed;           // 指示这次读写是否完成。0 表示未完成，1 表示成功完成，2 表示失败。
 };
 
 static void
@@ -183,42 +186,69 @@ reset_zone_and_wait_for_completion(struct hello_world_sequence *sequence)
 	sequence->is_completed = 0;
 }
 
+// hello_world() 函数是 hello_world 示例的核心函数，它会遍历所有已发现的 namespace，向每个 namespace 写入一个逻辑块，然后再读回这个逻辑块，最后打印出读回的数据。
 static void
 hello_world(void)
 {
-	struct ns_entry			*ns_entry;
-	struct hello_world_sequence	sequence;
-	int				rc;
-	size_t				sz;
+	struct ns_entry			*ns_entry;      // 遍历 g_namespaces 的当前节点
+	struct hello_world_sequence	sequence;   // 本轮异步 写->读 流程的上下文（靠本轮末尾轮询保证生命周期）
+	int				rc;                     // I/O 提交返回码
+	size_t				sz;                 // 接收 CMB 映射出来的缓冲区大小
 
+	// 从 g_namespaces 链表的第一个节点开始，每轮让 ns_entry 指向当前节点，再沿着 link 找下一个节点
+	// 在进入 hello_world() 之前，main() 已经调用了 spdk_nvme_probe()：
+	// 完成了设备发现、建立 Admin Queue（NVMe-oF 下就是连上 Target 并对 QID=0 发 Fabrics Connect），并通过 Identify 命令查出了控制器下的所有有效 namespace
+	// 每发现一个控制器，就会回调 attach_cb()，把每个活跃的 (ctrlr, ns) 封装成 ns_entry 挂到 g_namespaces 这个双向链表（TAILQ）上。
+	// 所以走到这里时：Admin 通道已通，但还没有任何 I/O 队列
 	TAILQ_FOREACH(ns_entry, &g_namespaces, link) {
-		/*
-		 * Allocate an I/O qpair that we can use to submit read/write requests
-		 *  to namespaces on the controller.  NVMe controllers typically support
-		 *  many qpairs per controller.  Any I/O qpair allocated for a controller
-		 *  can submit I/O to any namespace on that controller.
-		 *
-		 * The SPDK NVMe driver provides no synchronization for qpair accesses -
-		 *  the application must ensure only a single thread submits I/O to a
-		 *  qpair, and that same thread must also check for completions on that
-		 *  qpair.  This enables extremely efficient I/O processing by making all
-		 *  I/O operations completely lockless.
+
+		/* SPDK 为什么比传统内核路径更快：
+		 *  1. Qpair 归属于 Controller，而不是 Namespace:
+		 *  NSID 是填在每条 NVMe 命令里的字段，而不是绑死在队列上的，所以同一个 Controller 上的任意 I/O qpair 都能访问它下面的所有 Namespace。
+		 *  hello_world 这里为了代码简单，给每个 ns_entry 都申请了一个 qpair；生产环境千万别这么写——如果一个盘有几十个 namespace，按 namespace 建队列会迅速耗尽控制器队列数上限。
+		 *  正确做法是“每个工作线程（CPU 核）在每个 Controller 上只建 1 个 qpair”，该线程访问此控制器的多个 namespace 复用同一个 qpair。
+		 *  2. 完全无锁（Lockless）的线程绑定约束:
+		 *  SPDK 驱动在 qpair 的 I/O 路径上不加任何锁（mutex/spinlock）。
+         *  代价是把约束交给了调用方：同一个 qpair 的提交（submit）和收割完成（process_completions）必须严格由同一个线程执行（Share-Nothing 模型）。
+         *  对比 Linux 内核 NVMe/TCP（多核提交可能竞争 send_mutex、req_list 或跨核唤醒 io_work），SPDK 靠“1 线程独占 1 qpair + 轮询”直接消除了锁竞争、中断开销和跨核 Cache 抖动。
 		 */
-		ns_entry->qpair = spdk_nvme_ctrlr_alloc_io_qpair(ns_entry->ctrlr, NULL, 0);
+		// 向当前 namespace 所属的控制器申请一个 I/O 队列对，供后面的读写使用
+		// NVMe/PCIe 在大页内存分配 SQ/CQ 环形缓冲区，通过 Admin Queue 发 Create I/O CQ 和 Create I/O SQ 命令注册给 SSD
+		// NVMe/TCP 新建一条独立的 TCP 连接 → 执行 ICReq / ICResp 握手（协商 Digest、MAXH2CDATA 等）→ 发送 Fabrics Connect 绑定为新的 I/O QID
+		// NVMe/RDMA 创建 RDMA QP（Queue Pair）并建链 → 发送 Fabrics Connect 绑定为 I/O QID
+		// 是开销很大的慢路径操作
+		 ns_entry->qpair = spdk_nvme_ctrlr_alloc_io_qpair(ns_entry->ctrlr,  // 从哪个控制器申请
+			                                              NULL,             // 使用默认队列配置 (性能调优调整多)
+			                                              0);               // 自定义配置的大小，这里为 0
 		if (ns_entry->qpair == NULL) {
 			printf("ERROR: spdk_nvme_ctrlr_alloc_io_qpair() failed\n");
 			return;
 		}
 
 		/*
-		 * Use spdk_dma_zmalloc to allocate a 4KB zeroed buffer.  This memory
-		 * will be pinned, which is required for data buffers used for SPDK NVMe
-		 * I/O operations.
+		 * 本段做两件事：
+		 * 1. 为接下来的 Write I/O 准备一块 4KB 写缓冲区（sequence.buf）：
+		 *    优先映射控制器自带的 CMB，不支持或空间不足则回退到主机侧 DMA 大页内存。
+		 *    （Read I/O 的缓冲区会在 write_complete() 释放本块内存后单独重新分配）
+		 * 2. 初始化异步 I/O 上下文 sequence，供后续回调与轮询使用。
 		 */
+		// 优先尝试映射 CMB（Controller Memory Buffer，NVMe PCIe 可选特性：
+		// 将控制器板载 DRAM 通过 PCIe BAR 暴露给主机直接读写）
+		// using_cmb_io 用于记录内存来源，供 write_complete() 选择 unmap_cmb 或 spdk_free 释放
 		sequence.using_cmb_io = 1;
-		sequence.buf = spdk_nvme_ctrlr_map_cmb(ns_entry->ctrlr, &sz);
+		// sequence.buf 只用于 Write，不用于 Read
+		sequence.buf = spdk_nvme_ctrlr_map_cmb(ns_entry->ctrlr, &sz);  // 返回映射后的虚拟地址，并通过 &sz 输出可用的字节大小
+		// 当控制器不支持 CMB（NULL） 绝大多数消费级/普通企业级 SSD 没开 CMB 或 使用的是 NVMe-oF（TCP/RDMA）而非本地 PCIe
 		if (sequence.buf == NULL || sz < 0x1000) {
 			sequence.using_cmb_io = 0;
+			// 关闭 using_cmb_io 标志，改用 spdk_zmalloc() 从主机大页（Hugepages）中分配一块 DMA 内存
+			/*各参数含义：
+			 * size        0x1000: 分配的内存大小（4KB）并清零
+			 * align       0x1000: 按 4KB 对齐
+			 * phys_addr   NULL: unused (必须为 NULL)
+			 * socket_id   SPDK_ENV_NUMA_ID_ANY: 允许从任意 NUMA 节点分配
+			 * flags       SPDK_MALLOC_DMA: 分配可用于硬件 DMA 的内存
+			 */
 			sequence.buf = spdk_zmalloc(0x1000, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 		}
 		if (sequence.buf == NULL) {
@@ -230,23 +260,16 @@ hello_world(void)
 		} else {
 			printf("INFO: using host memory buffer for IO\n");
 		}
-		sequence.is_completed = 0;
-		sequence.ns_entry = ns_entry;
+		// 初始化异步上下文（SPDK 采用全异步提交 + 轮询完成）
+		sequence.is_completed = 0;      // 0: 未完成；read_complete() 中置 1 表示整套 写->读 结束，置 2 表示出错
+		sequence.ns_entry = ns_entry;   // 绑定当前 namespace 节点，供回调获取 ns/ctrlr/qpair
 
-		/*
-		 * If the namespace is a Zoned Namespace, rather than a regular
-		 * NVM namespace, we need to reset the first zone, before we
-		 * write to it. This not needed for regular NVM namespaces.
-		 */
+		//如果当前连上的是一块 ZNS（Zoned Namespaces） 盘，而不是普通的随机读写 NVMe 盘，就必须在往 LBA 0 写数据之前，先把第一个 Zone（Zone 0）重置掉
 		if (spdk_nvme_ns_get_csi(ns_entry->ns) == SPDK_NVME_CSI_ZNS) {
 			reset_zone_and_wait_for_completion(&sequence);
 		}
 
-		/*
-		 * Print DATA_BUFFER_STRING to sequence.buf. We will write this data to LBA
-		 *  0 on the namespace, and then later read it back into a separate buffer
-		 *  to demonstrate the full I/O path.
-		 */
+		// 把测试字符串（默认是 "Hello world!\n"）写进前面准备好的 4KB 缓冲区 sequence.buf
 		snprintf(sequence.buf, 0x1000, "%s", DATA_BUFFER_STRING);
 
 		/*
@@ -263,6 +286,7 @@ hello_world(void)
 		 *  It is the responsibility of the application to trigger the polling
 		 *  process.
 		 */
+		// 写 LBA 0 的一个逻辑块，同时传入回调 write_complete
 		rc = spdk_nvme_ns_cmd_write(ns_entry->ns, ns_entry->qpair, sequence.buf,
 					    0, /* LBA start */
 					    1, /* number of LBAs */
@@ -285,6 +309,8 @@ hello_world(void)
 		 *  print the buffer contents and set sequence.is_completed = 1.  That will
 		 *  break this loop and then exit the program.
 		 */
+
+		// 轮询等待写入完成 回调检查 NVMe 完成状态，然后提交读请求
 		while (!sequence.is_completed) {
 			spdk_nvme_qpair_process_completions(ns_entry->qpair, 0);
 		}

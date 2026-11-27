@@ -35,7 +35,10 @@ endif
 
 DPDK_INC := -I$(DPDK_INC_DIR)
 
-DPDK_LIB_LIST = rte_eal rte_kvargs rte_log rte_telemetry rte_argparse
+DPDK_LIB_LIST = rte_eal rte_kvargs rte_log rte_telemetry
+ifneq (, $(wildcard $(DPDK_LIB_DIR)/librte_argparse.*))
+DPDK_LIB_LIST += rte_argparse
+endif
 DPDK_LIB_LIST += rte_mempool_ring rte_mempool rte_ring
 DPDK_LIB_LIST += rte_bus_pci rte_pci
 

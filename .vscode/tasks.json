@@ -1,0 +1,35 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "SPDK: Build (Incremental)",
+            "type": "process",
+            "command": "/bin/bash",
+            "args": ["-c", "exec make -j\"$(nproc)\""],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "SPDK: Setup Hugepages",
+            "type": "process",
+            "command": "${workspaceFolder}/scripts/wsl_setup_hugepages.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "SPDK: Start nvmf_tgt (TCP 127.0.0.1:4420)",
+            "type": "process",
+            "command": "${workspaceFolder}/scripts/wsl_nvmf_target.sh",
+            "args": ["start"],
+            "dependsOn": "SPDK: Setup Hugepages",
+            "problemMatcher": []
+        },
+        {
+            "label": "SPDK: Stop nvmf_tgt",
+            "type": "process",
+            "command": "${workspaceFolder}/scripts/wsl_nvmf_target.sh",
+            "args": ["stop"],
+            "problemMatcher": []
+        }
+    ]
+}
